@@ -2,6 +2,11 @@ import os
 import math
 import hmac
 import requests
+import sqlite3
+import threading
+import time
+from urllib.parse import urlsplit
+from collections import Counter
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -102,7 +107,10 @@ def fetch_engine(engine):
             allow_redirects=False
         )
 
-        response.raise_for_status()
+        if response.status_code != 200:
+            result["error"] = "HTTP " + str(response.status_code)
+            result["status"] = "Unavailable"
+            return result
 
         data = response.json()
 
@@ -138,6 +146,16 @@ def fetch_engine(engine):
         result["status"] = "Unavailable"
         result["error"] = type(error).__name__
 
+    if result['status'] == 'Connected':
+        try:
+            stamp = datetime.fromisoformat(str(result['updated']).replace(' UTC', '+00:00').replace('Z', '+00:00'))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc)-stamp).total_seconds()
+            if age > 900 or age < -120:
+                result.update(status='Stale', error='Engine scan timestamp outside freshness window')
+        except (ValueError, TypeError):
+            result.update(status='Stale', error='Missing or invalid scan timestamp')
     return result
 
 
@@ -149,6 +167,10 @@ def collect():
             pool.map(fetch_engine, ENGINES)
         )
 
+    hosts = Counter(urlsplit(e['url']).hostname for e in engines if e['url'])
+    for e in engines:
+        if e['url'] and hosts[urlsplit(e['url']).hostname] > 1:
+            e.update(status='Duplicate URL', error='Shared engine hostname; excluded from totals', equity=None, cash=None, pnl=None)
     connected = [
         e for e in engines
         if e["status"] == "Connected"
@@ -378,7 +400,7 @@ height:100%;
 CLN SYSTEMS / MASTER CONTROL
 </div>
 
-<h1>QUANT MASTER</h1>
+<h1>QUANT MASTER 2.0</h1>
 
 <small>
 Central Trading Intelligence
@@ -387,7 +409,7 @@ Central Trading Intelligence
 <div class="card">
 
 <div class="flex">
-<div class="tag">COMBINED PORTFOLIO</div>
+<div class="tag">{{ "COMBINED PORTFOLIO" if d.connected == 3 else "PARTIAL PORTFOLIO" }}</div>
 <small>{{d.connected}} / 3 linked</small>
 </div>
 
@@ -448,7 +470,22 @@ Dashboard refresh: {{d.updated}}
 
 <div class="card">
 
-<div class="tag">ENGINE NETWORK</div>
+<div class="tag">HISTORICAL MEMORY / UTC</div>
+<h3>Portfolio equity history</h3>
+{% if history.points %}
+<svg viewBox="0 0 600 160" style="height:200px" role="img" aria-label="Combined equity history">
+<polyline points="{{history.points}}" fill="none" stroke="#39e6a3" stroke-width="2"/>
+</svg>
+<small>Range: ${{'%.2f'|format(history.low)}} – ${{'%.2f'|format(history.high)}} · {{history.count}} complete samples · last 24 hours</small>
+{% else %}<p>Waiting for at least two complete samples.</p>{% endif %}
+<p>Observed portfolio drawdown: {{history.drawdown if history.drawdown is not none else '—'}}{% if history.drawdown is not none %}%{% endif %}</p>
+<h3>Individual engine performance · last 24 hours</h3>
+{% for e in history.lines %}<p>{{e.id}} · {{e.count}} samples{% if e.low is not none %} · ${{'%.2f'|format(e.low)}} – ${{'%.2f'|format(e.high)}}{% endif %}</p><svg viewBox="0 0 600 160" style="height:90px"><polyline points="{{e.points}}" fill="none" stroke="#4ee5ff" stroke-width="2"/></svg>{% endfor %}
+<h3>Daily summary</h3>
+{% for day in history.days %}<p>{{day.day}} UTC · ${{'%.2f'|format(day.first)}} → ${{'%.2f'|format(day.last)}} · change {{'%+.2f'|format(day.last-day.first)}} USD</p>{% else %}<p>No complete daily observations yet.</p>{% endfor %}
+<small>Observed samples only; not midnight-to-midnight returns. Chart lines connect available observations across gaps. History starts at installation. Resets can distort performance.</small>
+<p class="yellow">{{collector_error}}</p>
+</div><div class="card"><div class="tag">ENGINE NETWORK</div>
 
 <div class="network">
 
@@ -680,9 +717,9 @@ Not a centralized trading halt.
 </div>
 
 <small>
-CLN Quant Master V1.0.
-Combined values include connected engines only.
-API connectivity does not verify price freshness.
+CLN Quant Master V2.0.
+Combined values include fresh, uniquely configured engines only.
+Scan freshness does not verify underlying candle freshness.
 Independent simulated accounts.
 No real orders or proven profitability.
 </small>
@@ -693,31 +730,80 @@ No real orders or proven profitability.
 """
 
 
-@app.route("/")
+DATA = os.getenv("DATA_DIR", "/data")
+os.makedirs(DATA, exist_ok=True)
+DB = os.path.join(DATA, "master_history.sqlite3")
+LOCK = threading.Lock()
+LATEST = None
+COLLECTOR_ERROR = ""
+
+def connect_db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
+
+with connect_db() as c:
+    c.execute("CREATE TABLE IF NOT EXISTS samples (minute INTEGER, engine TEXT, equity REAL, PRIMARY KEY(minute,engine))")
+
+def record(d):
+    minute = int(time.time() // 60)
+    with connect_db() as c:
+        for e in d['engines']:
+            if e['status'] == 'Connected':
+                c.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?)',(minute,e['id'],e['equity']))
+        if d['connected'] == 3:
+            c.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?)',(minute,'TOTAL',d['equity']))
+        c.execute('DELETE FROM samples WHERE minute < ?', (minute-90*1440,))
+
+def worker():
+    global LATEST, COLLECTOR_ERROR
+    while True:
+        start = time.monotonic()
+        try:
+            d = collect()
+            with LOCK:
+                LATEST = d
+            record(d)
+            COLLECTOR_ERROR = ''
+        except Exception as exc:
+            COLLECTOR_ERROR = 'Collector error: ' + type(exc).__name__
+        time.sleep(max(1,60-(time.monotonic()-start)))
+
+def chart(rows):
+    if not rows:
+        return dict(points='',low=None,high=None,count=0)
+    vals=[r['equity'] for r in rows]; lo=min(vals); hi=max(vals)
+    span=max(1,rows[-1]['minute']-rows[0]['minute'])
+    points=' '.join(f"{(r['minute']-rows[0]['minute'])*600/span:.1f},{145-(r['equity']-lo)*130/max(.01,hi-lo):.1f}" for r in rows) if len(rows)>1 else ''
+    return dict(points=points,low=lo,high=hi,count=len(rows))
+
+def history():
+    with connect_db() as c:
+        rows=c.execute('SELECT * FROM samples WHERE minute>=? ORDER BY minute',(int(time.time()//60)-1440,)).fetchall()
+        total=c.execute("SELECT * FROM samples WHERE engine='TOTAL' ORDER BY minute").fetchall()
+    h=chart([r for r in rows if r['engine']=='TOTAL'])
+    h['lines']=[dict(id=e,**chart([r for r in rows if r['engine']==e])) for e in ('V1','V2','V3')]
+    peak=None; dd=0; days={}
+    for r in total:
+        v=r['equity']; peak=v if peak is None else max(peak,v)
+        if peak>0: dd=max(dd,100*(peak-v)/peak)
+        day=datetime.fromtimestamp(r['minute']*60,timezone.utc).date().isoformat()
+        days.setdefault(day,dict(day=day,first=v,last=v))['last']=v
+    h['drawdown']=round(dd,2) if total else None
+    h['days']=list(days.values())[-7:][::-1]
+    return h
+
+@app.route('/')
 def dashboard():
+    with LOCK:
+        data=LATEST
+    if data is None:
+        return Response('Master collector starting. Refresh shortly.',503,{'Retry-After':'10'})
+    v3_url=os.getenv('V3_URL','').rstrip('/')
+    return render_template_string(PAGE,d=data,research_url=v3_url+'/research' if v3_url.startswith('https://') else '',history=history(),collector_error=COLLECTOR_ERROR)
 
-    data = collect()
+# Existing Dockerfile uses one Gunicorn worker, without preload.
+threading.Thread(target=worker,daemon=True,name='master-collector').start()
 
-    v3_url = os.getenv(
-        "V3_URL", ""
-    ).rstrip("/")
-
-    research_url = (
-        v3_url + "/research"
-        if v3_url.startswith("https://")
-        else ""
-    )
-
-    return render_template_string(
-        PAGE,
-        d=data,
-        research_url=research_url
-    )
-
-
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 8080)),
-        use_reloader=False
-    )
+if __name__ == '__main__':
+    app.run(host='0.0.0.0',port=int(os.getenv('PORT',8080)),use_reloader=False)
